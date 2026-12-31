@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tombala</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:#10231c;color:#f4f1e6;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;
+ padding:max(1.5vmin,env(safe-area-inset-top)) 2vmin max(1.5vmin,env(safe-area-inset-bottom));gap:1.5vmin}
+main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:3vmin}
+#left{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vmin;min-width:0}
+#last{font-size:min(44vh,26vw);line-height:1;font-weight:800;color:#ffd34d;font-variant-numeric:tabular-nums}
+#prev{display:flex;gap:1.5vmin;min-height:6vmin;font-size:5vmin;font-weight:700;font-variant-numeric:tabular-nums}
+#count{font-size:max(16px,2.6vmin)}
+#board{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));grid-template-rows:repeat(9,minmax(0,1fr));gap:.7vmin;min-height:0}
+#board button{border:0;border-radius:.8vmin;background:#1d3a30;color:#a9c2b7;font:600 min(4.6vh,3.4vw) system-ui,sans-serif;
+ font-variant-numeric:tabular-nums;padding:0;cursor:pointer;min-width:0}
+#board .on{background:#f4f1e6;color:#10231c;font-weight:800}
+#board .new{background:#ffd34d}
+form{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center}
+input,form button{font:600 20px system-ui,sans-serif;height:52px;border-radius:10px;border:2px solid #6f9384;padding:0 18px}
+input{width:130px;background:#fff;color:#10231c;text-align:center;font-size:26px}
+form button{background:#1d3a30;color:#f4f1e6;cursor:pointer}
+#add{background:#ffd34d;color:#10231c;border-color:#ffd34d}
+#msg{flex-basis:100%;text-align:center;min-height:24px;font-size:17px}
+:focus-visible{outline:3px solid #ffd34d;outline-offset:2px}
+.screen form{display:none}
+@media (orientation:portrait){main{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+ #last{font-size:min(24vh,50vw)}#board button{font-size:min(3.6vh,5vw)}#left{gap:1vmin}}
+</style>
+</head>
+<body>
+<main>
+ <section id="left"><div id="last" aria-live="assertive">–</div><div id="prev" aria-label="Önceki sayılar"></div><div id="count"></div></section>
+ <section id="board" aria-label="1-90 tablosu"></section>
+</main>
+<form id="form" autocomplete="off" novalidate>
+ <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="2" aria-label="Çekilen sayı" placeholder="1-90">
+ <button id="add">Ekle</button>
+ <button type="button" id="undo">Geri al</button>
+ <button type="button" id="show">Büyük ekran</button>
+ <button type="button" id="reset">Yeni oyun</button>
+ <div id="msg" role="status"></div>
+</form>
+<script>
+const $ = id => document.getElementById(id), KEY = 'tombala-90';
+const isScreen = location.hash === '#ekran';      // the second window: shows only, follows the first one
+let drawn = [], screenWin = null, armed = 0;
+
+const valid = a => Array.isArray(a) && a.every(n => Number.isInteger(n) && n >= 1 && n <= 90) && new Set(a).size === a.length;
+
+for (let n = 1; n <= 90; n++) {
+  const b = document.createElement('button');
+  b.textContent = n;
+  b.onclick = () => { if (!isScreen) add(n); };
+  $('board').append(b);
+}
+
+function render() {
+  const last = drawn[drawn.length - 1];
+  $('last').textContent = last ?? '–';
+  $('prev').replaceChildren(...drawn.slice(-6, -1).reverse().map(n => {
+    const s = document.createElement('span'); s.textContent = n; return s; }));
+  $('count').textContent = `Çekilen: ${drawn.length} · Kalan: ${90 - drawn.length}`;
+  [...$('board').children].forEach((b, i) => {
+    b.className = i + 1 === last ? 'on new' : drawn.includes(i + 1) ? 'on' : '';
+    b.setAttribute('aria-label', `${i + 1}${b.className ? ', çekildi' : ''}`);
+  });
+}
+function send() { if (screenWin && !screenWin.closed) screenWin.postMessage({ tombala: drawn }, '*'); }
+function changed() {
+  try { localStorage.setItem(KEY, JSON.stringify(drawn)); } catch {}
+  render(); send();
+}
+function add(n) {
+  if (!Number.isInteger(n) || n < 1 || n > 90) return $('msg').textContent = '1 ile 90 arasında bir sayı girin.';
+  if (drawn.includes(n)) return $('msg').textContent = `${n} zaten çekildi.`;
+  drawn.push(n); $('msg').textContent = ''; changed();
+}
+$('form').onsubmit = e => {
+  e.preventDefault();
+  const t = $('num').value.trim();
+  add(/^\d{1,2}$/.test(t) ? Number(t) : NaN);
+  $('num').value = ''; $('num').focus();
+};
+$('undo').onclick = () => {
+  const n = drawn.pop();
+  $('msg').textContent = n ? `${n} geri alındı.` : 'Geri alınacak sayı yok.';
+  changed();
+};
+$('reset').onclick = () => {                      // two presses, so one wrong tap cannot clear the game
+  clearTimeout(armed);
+  if ($('reset').dataset.sure) {
+    drawn = []; delete $('reset').dataset.sure; $('reset').textContent = 'Yeni oyun'; $('msg').textContent = ''; return changed();
+  }
+  $('reset').dataset.sure = 1; $('reset').textContent = 'Silmek için tekrar basın';
+  armed = setTimeout(() => { delete $('reset').dataset.sure; $('reset').textContent = 'Yeni oyun'; }, 4000);
+};
+$('show').onclick = () => {
+  screenWin = window.open(location.href.split('#')[0] + '#ekran', 'tombala-ekran', 'width=1280,height=720');
+  $('msg').textContent = screenWin ? 'Açılan pencereyi TV’ye taşıyın; tam ekran için pencereye tıklayın.'
+                                   : 'Tarayıcı pencereyi engelledi; açılır pencerelere izin verin.';
+};
+addEventListener('message', e => {
+  if (isScreen) { if (e.source === opener && valid(e.data?.tombala)) { drawn = e.data.tombala; render(); } }
+  else if (e.data === 'tombala-ready' && e.source === screenWin) send();
+});
+if (isScreen) {
+  document.body.className = 'screen';
+  document.title = 'Tombala ekranı';
+  document.body.onclick = () => document.documentElement.requestFullscreen?.().catch(() => {});
+  opener?.postMessage('tombala-ready', '*');
+}
+try { const a = JSON.parse(localStorage.getItem(KEY)); if (valid(a)) drawn = a; } catch {}
+render();
+if (!isScreen && matchMedia('(hover:hover)').matches) $('num').focus();
+</script>
+</body>
+</html>
