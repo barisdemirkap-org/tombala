@@ -26,9 +26,14 @@ form button{background:#1d3a30;color:#f4f1e6;cursor:pointer}
 #add{background:#ffd34d;color:#10231c;border-color:#ffd34d}
 #msg{flex-basis:100%;text-align:center;min-height:24px;font-size:17px}
 :focus-visible{outline:3px solid #ffd34d;outline-offset:2px}
-.screen form{display:none}
+#live{flex-basis:100%;text-align:center;font-size:17px}
+#live b{font-size:24px;letter-spacing:.08em;color:#ffd34d}
+.screen form>:not(#live){display:none}
 @media (orientation:portrait){main{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
- #last{font-size:min(24vh,50vw)}#board button{font-size:min(3.6vh,5vw)}#left{gap:1vmin}}
+ #last{font-size:min(17vh,50vw)}#board button{font-size:min(3vh,5vw)}#left{gap:1vmin}
+ form{gap:6px}input,form button{height:44px;font-size:16px;padding:0 12px}input{width:110px;font-size:22px}
+ #msg{min-height:20px;font-size:15px}#live{font-size:15px}#live b{font-size:20px}}
+@media (hover:none) and (pointer:coarse){#show{display:none}}   /* a phone has no second window for a TV */
 </style>
 </head>
 <body>
@@ -37,17 +42,26 @@ form button{background:#1d3a30;color:#f4f1e6;cursor:pointer}
  <section id="board" aria-label="1-90 tablosu"></section>
 </main>
 <form id="form" autocomplete="off" novalidate>
- <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="2" aria-label="Çekilen sayı" placeholder="1-90">
+ <input id="num" inputmode="numeric" pattern="[0-9]*" maxlength="7" aria-label="Çekilen sayı" placeholder="1-90">
  <button id="add">Ekle</button>
  <button type="button" id="undo">Geri al</button>
  <button type="button" id="show">Büyük ekran</button>
  <button type="button" id="reset">Yeni oyun</button>
+ <button type="button" id="share">Paylaş</button>
+ <button type="button" id="watch">Kodla izle</button>
+ <div id="live"></div>
  <div id="msg" role="status"></div>
 </form>
 <script>
 const $ = id => document.getElementById(id), KEY = 'tombala-90';
-const isScreen = location.hash === '#ekran';      // the second window: shows only, follows the first one
-let drawn = [], screenWin = null, armed = 0;
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch {} return null; };
+const second = location.hash === '#ekran';        // the second window: shows only, follows the first one
+let code = store(KEY + '-code');                  // this device's own game
+if (!/^\d{6}$/.test(code)) { code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, '0'); store(KEY + '-code', code); }
+const asked = /^#(\d{6})$/.exec(location.hash)?.[1];
+const viewer = !!asked && asked !== code;         // shows only, follows the device that has this code
+const isScreen = second || viewer;
+let drawn = [], version = 0, screenWin = null, armed = 0;
 
 const valid = a => Array.isArray(a) && a.every(n => Number.isInteger(n) && n >= 1 && n <= 90) && new Set(a).size === a.length;
 
@@ -71,8 +85,9 @@ function render() {
 }
 function send() { if (screenWin && !screenWin.closed) screenWin.postMessage({ tombala: drawn }, '*'); }
 function changed() {
-  try { localStorage.setItem(KEY, JSON.stringify(drawn)); } catch {}
-  render(); send();
+  version = Math.max(version + 1, Date.now());
+  store(KEY + '-version', version); store(KEY, JSON.stringify(drawn));
+  render(); send(); publish();
 }
 function add(n) {
   if (!Number.isInteger(n) || n < 1 || n > 90) return $('msg').textContent = '1 ile 90 arasında bir sayı girin.';
@@ -104,17 +119,111 @@ $('show').onclick = () => {
                                    : 'Tarayıcı pencereyi engelledi; açılır pencerelere izin verin.';
 };
 addEventListener('message', e => {
-  if (isScreen) { if (e.source === opener && valid(e.data?.tombala)) { drawn = e.data.tombala; render(); } }
+  if (viewer) return;
+  if (second) { if (e.source === opener && valid(e.data?.tombala)) { drawn = e.data.tombala; render(); } }
   else if (e.data === 'tombala-ready' && e.source === screenWin) send();
 });
 if (isScreen) {
+  $('live').hidden = second;
   document.body.className = 'screen';
   document.title = 'Tombala ekranı';
   document.body.onclick = () => document.documentElement.requestFullscreen?.().catch(() => {});
-  opener?.postMessage('tombala-ready', '*');
+  if (second) opener?.postMessage('tombala-ready', '*');
+  const awake = () => document.visibilityState === 'visible' && navigator.wakeLock?.request('screen').catch(() => {});
+  awake(); document.addEventListener('visibilitychange', awake);
 }
-try { const a = JSON.parse(localStorage.getItem(KEY)); if (valid(a)) drawn = a; } catch {}
+function load() {
+  try { const a = JSON.parse(store(KEY)); if (valid(a)) { drawn = a; version = Number(store(KEY + '-version')) || 0; } } catch {}
+}
+if (!viewer) load();
+if (!isScreen) addEventListener('storage', e => { if (e.key === KEY) { load(); render(); send(); } });   // another tab here
 render();
+
+// Live view on other devices. The state goes, encrypted with a key made from the code, through two public MQTT
+// servers at once; each keeps the last one, so a device that comes late or lost its connection gets it too.
+const SERVERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const room = asked ?? code, links = [];
+let key, topic, seen = false;
+const enc = new TextEncoder(), dec = new TextDecoder();
+const str = t => { const b = enc.encode(t); return [b.length >> 8, b.length & 255, ...b]; };
+function packet(type, body) {
+  const len = []; let n = body.length;
+  do { len.push((n % 128) | (n > 127 ? 128 : 0)); n = Math.floor(n / 128); } while (n);
+  return new Uint8Array([type, ...len, ...body]);
+}
+function status() {
+  const on = links.some(l => l.up), nice = room.slice(0, 3) + ' ' + room.slice(3), b = document.createElement('b');
+  b.textContent = nice;
+  $('live').replaceChildren('Kod: ', b, !on ? ' · bağlantı yok, deneniyor' : viewer && !seen ? ' · bağlı, oyun bekleniyor' : ' · canlı');
+}
+async function publish() {
+  if (isScreen || !key) return;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify({ v: version, d: drawn })));
+  const p = packet(0x31, [...str(topic), ...iv, ...new Uint8Array(data)]);       // 0x31: publish, keep the last one
+  for (const l of links) if (l.up) l.ws.send(p);
+}
+async function receive(payload) {
+  try {
+    const m = JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: payload.slice(0, 12) }, key, payload.slice(12))));
+    if (!valid(m.d) || !Number.isFinite(m.v) || (seen && m.v <= version)) return;
+    seen = true; version = m.v; drawn = m.d; render(); status();
+  } catch {}                                      // not ours
+}
+function connect(l) {
+  clearTimeout(l.again);
+  if (l.ws) { l.ws.onclose = l.ws.onmessage = l.ws.onopen = null; l.ws.close(); }
+  const ws = l.ws = new WebSocket(l.url, 'mqtt'); ws.binaryType = 'arraybuffer';
+  l.up = false; l.heard = Date.now(); let buf = new Uint8Array();
+  ws.onopen = () => ws.send(packet(0x10, [...str('MQTT'), 4, 2, 0, 60, ...str('tb' + crypto.randomUUID().replaceAll('-', '').slice(0, 20))]));
+  ws.onclose = () => { l.up = false; status(); l.again = setTimeout(connect, 3000, l); };
+  ws.onmessage = e => {
+    l.heard = Date.now();
+    const more = new Uint8Array(buf.length + e.data.byteLength); more.set(buf); more.set(new Uint8Array(e.data), buf.length); buf = more;
+    for (;;) {
+      let n = 0, i = 1, k = 1, b;
+      do { if (i >= buf.length) return; b = buf[i++]; n += (b & 127) * k; k *= 128; } while (b & 128);
+      if (buf.length < i + n) return;
+      const type = buf[0] >> 4, body = buf.slice(i, i + n); buf = buf.slice(i + n);
+      if (type === 2) {
+        if (body[1]) return ws.close();
+        l.up = true; status();
+        if (viewer) ws.send(packet(0x82, [0, 1, ...str(topic), 0])); else publish();
+      } else if (type === 3 && viewer) receive(body.slice(2 + (body[0] << 8 | body[1])));
+    }
+  };
+}
+async function live() {
+  const base = await crypto.subtle.importKey('raw', enc.encode(room), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('tombala-90'), iterations: 200000 }, base, 384));
+  key = await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  topic = 'tombala90/' + [...bits.slice(32)].map(x => x.toString(16).padStart(2, '0')).join('');
+  for (const url of SERVERS) { const l = { url }; links.push(l); connect(l); }
+  status();
+  const check = () => { for (const l of links) {
+    if (Date.now() - l.heard > 35000) { connect(l); status(); }
+    else if (l.up) l.ws.send(packet(0xc0, []));
+  } };
+  setInterval(() => { check(); publish(); }, 15000);
+  const back = () => { if (document.visibilityState === 'visible') { check(); publish(); } };      // phone woke up
+  document.addEventListener('visibilitychange', back); addEventListener('online', () => links.forEach(connect));
+}
+if (!second) live();
+addEventListener('hashchange', () => location.reload());
+$('share').onclick = async () => {
+  const url = location.href.split('#')[0] + '#' + code;
+  try {
+    if (navigator.share) await navigator.share({ title: 'Tombala', url });
+    else { await navigator.clipboard.writeText(url); $('msg').textContent = 'Link kopyalandı.'; }
+  } catch (e) { if (e.name !== 'AbortError') $('msg').textContent = url; }
+};
+$('watch').onclick = () => {
+  const t = $('num').value.replace(/\D/g, '');
+  if (t.length !== 6) { $('msg').textContent = 'Diğer cihazdaki 6 haneli kodu kutuya yazıp yeniden basın.'; $('num').value = ''; return $('num').focus(); }
+  if (t === code) return $('msg').textContent = 'Bu, bu cihazın kendi kodu.';
+  location.hash = t;
+};
 if (!isScreen && matchMedia('(hover:hover)').matches) $('num').focus();
 </script>
 </body>
